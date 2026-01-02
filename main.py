@@ -1,25 +1,28 @@
-from fastapi import FastAPI, HTTPException, BackgroundTasks, Request, Form, UploadFile, File
+from fastapi import FastAPI, HTTPException,  Request, Form
 from fastapi.middleware.cors import CORSMiddleware
-from fastapi.responses import FileResponse, StreamingResponse, HTMLResponse, JSONResponse
+from fastapi.responses import  StreamingResponse, HTMLResponse, JSONResponse
 from fastapi.staticfiles import StaticFiles
 from fastapi.templating import Jinja2Templates
 from pydantic import BaseModel
 from typing import List, Optional
-import requests
 import pandas as pd
 from datetime import datetime, date
-import json
-import io
 import uuid
-import os
 import tempfile
 import PyPDF2
 import time
-import re
 import uvicorn
 import asyncio
-
+import requests
+import io
+import re
+from openai import OpenAI
+import json
+from dotenv import load_dotenv
+import os
+from openai import OpenAI
 app = FastAPI(title="BOAMP Data Extractor Pro", version="3.0.0")
+load_dotenv()
 
 # Create directories if they don't exist
 os.makedirs("static", exist_ok=True)
@@ -56,13 +59,13 @@ jobs = {}
 processing_state = {}
 
 # Main function to get BOAMP records
-def get_all_records_for_date(target_date, max_records=5000):
+def get_all_records_for_date(target_date, max_records=10000):
     """Get all records for a specific date with all available fields"""
     url = "https://boamp-datadila.opendatasoft.com/api/explore/v2.1/catalog/datasets/boamp/records"
     all_records = []
     offset = 0
     limit = 100
-    
+
     while len(all_records) < max_records:
         params = {
             'order_by': 'dateparution DESC',
@@ -74,7 +77,7 @@ def get_all_records_for_date(target_date, max_records=5000):
         try:
             response = requests.get(url, params=params)
             response.raise_for_status()
-            
+
             data = response.json()
             records = data.get('results', [])
 
@@ -82,26 +85,25 @@ def get_all_records_for_date(target_date, max_records=5000):
                 break  # No more records
 
             # Filter records for our target date
-            target_records = [record for record in records if record.get('dateparution') == target_date]
+            target_records = [record for record in records if record.get('dateparution') <= target_date]
 
             # If we found target records, add them
             if target_records:
                 all_records.extend(target_records)
 
-            # Check if we've moved past our target date (since we're sorting DESC)
-            if records and records[-1].get('dateparution', '') < target_date:
-                break
+
 
             offset += limit
 
             if offset > 10000:
                 break
-                
+
         except requests.exceptions.RequestException as e:
             print(f"Error fetching data: {e}")
             break
 
     return all_records
+
 
 # Function to create cleaned dataframe
 def create_excel_simple(records: List[dict], target_date: str):
@@ -261,7 +263,10 @@ def extract_pdf_content(df: pd.DataFrame, process_id: str):
     df_with_pdf['lot_numbers'] = ""
     df_with_pdf['visite_obligatoire'] = ""
     df_with_pdf['keywords_used'] = ""
-    
+    # Add these to the list of new columns (around line 410)
+    df_with_pdf['boamp_link'] = ""
+    df_with_pdf['dce_link'] = ""
+
     total_records = len(df_with_pdf)
     successful = 0
     errors = 0
@@ -337,6 +342,7 @@ def extract_pdf_content(df: pd.DataFrame, process_id: str):
                     df_with_pdf.at[index, 'pages_extracted'] = len(pdf_reader.pages)
                     df_with_pdf.at[index, 'pdf_status'] = "Success"
                     
+                    
                     # Extract keywords from the row (could be string or list)
                     if isinstance(keywords_from_row, str):
                         # Split by semicolon if it's a combined string from deduplication
@@ -358,7 +364,20 @@ def extract_pdf_content(df: pd.DataFrame, process_id: str):
                     df_with_pdf.at[index, 'visite_obligatoire'] = visite_result
                     
                     successful += 1
-                
+                    # Extract links from PDF content
+                    pdf_links = extract_http_from_text_simple(full_text)
+                    # Load .env
+
+
+                    linkk=result = classify_boamp_dce(
+                                                        links=pdf_links,
+                                                        api_key=" api cle"
+
+                                                    )
+                    df_with_pdf.at[index, 'boamp_link'] = result.get('boamp', '')
+                    df_with_pdf.at[index, 'dce_link'] = result.get('dce', '')
+
+
                 # Clean up
                 os.unlink(temp_path)
                 
@@ -382,6 +401,10 @@ def extract_pdf_content(df: pd.DataFrame, process_id: str):
     processing_state[process_id]['result'] = df_with_pdf.to_dict('records')
     
     return df_with_pdf
+
+
+
+
 
 def search_keywords_and_find_lot(text: str, keywords: List[str]):
     """
@@ -451,7 +474,7 @@ def search_keywords_and_find_lot(text: str, keywords: List[str]):
 
 def check_visite_obligatoire(text: str, keywords: List[str]):
     """
-    Search for keywords in PDF text and check if 'visite' appears before them
+    Search for keywords in PDF text and extract text from 'visite' to keyword
     """
     try:
         # Search for each keyword
@@ -461,21 +484,109 @@ def check_visite_obligatoire(text: str, keywords: List[str]):
             
             for match in keyword_matches:
                 keyword_position = match.start()
+                keyword_end = match.end()
                 
                 # Extract text before the keyword (look back up to 500 characters)
                 text_before = text[max(0, keyword_position - 500):keyword_position]
                 
-                # Check if "visite" appears before the keyword
-                visite_patterns = [r"visites", r"visite"]
+                # Find the last occurrence of "visite" before the keyword
+                visite_pattern = r"visites?"
+                visite_matches = list(re.finditer(visite_pattern, text_before, re.IGNORECASE))
                 
-                for pattern in visite_patterns:
-                    if re.search(pattern, text_before, re.IGNORECASE):
-                        return "yes"
+                if visite_matches:
+                    # Get the last "visite" occurrence (closest to the keyword)
+                    last_visite_match = visite_matches[-1]
+                    visite_position = max(0, keyword_position - 500) + last_visite_match.start()
+                    
+                    # Extract text from "visite" to the end of the keyword
+                    extracted_text = text[visite_position:keyword_end]
+                    
+                    # Clean up the extracted text - remove extra whitespace
+                    extracted_text = ' '.join(extracted_text.split())
+                    
+                    return extracted_text
         
-        return "no"
+        return "pas mentionné"
             
     except Exception as e:
-        return "no"
+        return "pas mentionné"
+import PyPDF2
+
+def extract_http_from_text_simple(text: str) -> list[str]:
+    links = []
+    i = 0
+    while i < len(text):
+        i = text.find('http', i)
+        if i == -1:
+            break
+        segment = text[i:i+200]
+        links.append(segment)
+        i += 4
+    return links
+
+from openai import OpenAI
+import json
+
+
+def classify_boamp_dce(links: list[str],api_key: str,model: str = "gpt-4.1-mini") -> dict:
+    """
+    Classify extracted URLs into BOAMP or DCE using ChatGPT.
+
+    Args:
+        links (list[str]): List of extracted URLs (possibly broken / noisy)
+        api_key (str): OpenAI API key
+        model (str): OpenAI model to use
+
+    Returns:
+        dict: {
+            "boamp": str | None,
+            "dce": str | None
+        }
+    """
+
+
+    # Load .env
+    load_dotenv()
+
+    # Get key from environment
+    client = OpenAI(
+        api_key=os.getenv("OPENAI_API_KEY")
+    )
+    system_prompt = """
+        You are an expert in French public procurement (marchés publics).
+
+        Given a list of keywords and a texte related to this keyword and this is a definition 
+        possible the keywords could be a number of code cpv 4500000 used on appel offre 
+        your tast is define the lot nubmer 
+
+        Return ONLY a JSON object:
+        {
+        "keyword": string | null,
+        "lot and its number ": string | null
+        }
+        """
+
+    response = client.chat.completions.create(
+        model=model,
+        messages=[
+            {"role": "system", "content": system_prompt},
+            {"role": "user", "content": json.dumps(links, ensure_ascii=False)}
+        ],
+        temperature=0
+    )
+
+    content = response.choices[0].message.content.strip()
+
+    try:
+        return json.loads(content)
+    except json.JSONDecodeError:
+        # Safe fallback for production
+        return {
+            "boamp": None,
+            "dce": None,
+            "error": "Invalid JSON returned by model",
+            "raw_output": content
+        }
 
 @app.get("/", response_class=HTMLResponse)
 async def read_root(request: Request):
@@ -594,6 +705,8 @@ async def run_processing(process_id: str, target_date: str, all_keywords: List[s
         processed_df = extract_pdf_content(df_final, process_id)
         
         # Create summary table
+         # Update the summary_table creation to include extracted link
+        # In the run_processing function, update the summary_table creation:
         summary_table = pd.DataFrame({
             "Keywords": processed_df.get('keyword', 'N/A'),
             'Acheteur': processed_df.get('nomacheteur', 'N/A'),
@@ -602,7 +715,10 @@ async def run_processing(process_id: str, target_date: str, all_keywords: List[s
             'Visite Obligatoire': processed_df.get('visite_obligatoire', 'no'),
             'Département': processed_df.get('code_departement_trouve', processed_df.get('code_departement', 'N/A')),
             'Date Limite': processed_df.get('datelimitereponse', 'Pas Mentionné'),
-            'PDF Link': processed_df.get('generated_link', 'N/A')
+            'PDF Link': processed_df.get('generated_link', 'N/A'),
+            'boamp': processed_df.get('boamp_link', ''),
+            'dce': processed_df.get('dce_link', 'N/A'),
+                # This should now contain the correct URL
         })
         
         processing_state[process_id]['summary_table'] = summary_table.to_dict('records')
